@@ -27,6 +27,8 @@ const DEFAULT_UTM_SOURCE = 'official_web';
 const DEFAULT_UTM_MEDIUM = 'organic';
 const DEFAULT_UTM_CAMPAIGN = 'website_referral';
 const FIRST_TOUCH_STORAGE_KEY = 'kamidana_first_touch_utm_v1';
+const JOURNAL_ORIGIN_STORAGE_KEY = 'kamidana_journal_origin_v1';
+const STICKY_CTA_REVEAL_SCROLL_Y = 280;
 
 function renderKoyomiPage() {
   const calendar = typeof window !== 'undefined' ? window.KamidanaKoyomi : null;
@@ -145,11 +147,24 @@ document.addEventListener('DOMContentLoaded', function() {
   const inboundCampaign = effectiveUtm.campaign;
   const inboundContent = effectiveUtm.content;
   const utmTerm = effectiveUtm.term;
+  const hasExternalUtm = Boolean(utmSource || utmMedium || inboundCampaign || inboundContent || utmTerm);
 
-  // Fallback to defaults if not present
-  const source = utmSource || DEFAULT_UTM_SOURCE;
-  const medium = utmMedium || DEFAULT_UTM_MEDIUM;
-  const term = utmTerm;
+  let journalOrigin = null;
+  try {
+    const storedOrigin = window.sessionStorage.getItem(JOURNAL_ORIGIN_STORAGE_KEY);
+    if (storedOrigin) {
+      journalOrigin = JSON.parse(storedOrigin);
+    }
+  } catch (e) {
+    journalOrigin = null;
+  }
+
+  function buildJournalOriginCampaign(origin) {
+    if (!origin || !origin.slug) return null;
+    const langPrefix = origin.lang === 'ja' ? 'ja' : 'en';
+    const compactSlug = String(origin.slug).replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+    return `jrnl_${langPrefix}_${compactSlug}_lp`.substring(0, 40);
+  }
 
   function getJournalCtaContext(element) {
     const cta = element.closest('[data-journal-cta]');
@@ -190,15 +205,19 @@ document.addEventListener('DOMContentLoaded', function() {
     const context = getJournalCtaContext(badge);
     if (!context) return null;
 
+    const store = getStore(badge.getAttribute('href') || '');
+    if (!store) return null;
+
     return {
       article_slug: context.articleSlug,
       article_topic: context.articleTopic,
       cta_placement: context.placement,
-      store_name: getStore(badge.getAttribute('href') || '').name
+      store_name: store.name
     };
   }
 
   // 2. Update all store badge links with UTM parameters
+  // Priority: external first-touch UTM > Journal CTA context > Journal->LP session origin > site default.
   const storeBadges = document.querySelectorAll('.store-badge');
   storeBadges.forEach(function(badge) {
     const originalHref = badge.getAttribute('href');
@@ -207,25 +226,47 @@ document.addEventListener('DOMContentLoaded', function() {
     if (!store) return;
 
     const ctaContext = getJournalCtaContext(badge);
-    const badgeSource = ctaContext ? 'journal' : (utmSource || DEFAULT_UTM_SOURCE);
-    const badgeMedium = ctaContext ? (ctaContext.placement || 'article') : (utmMedium || DEFAULT_UTM_MEDIUM);
-    const campaign = ctaContext ? ctaContext.storeCampaign : (inboundCampaign || DEFAULT_UTM_CAMPAIGN);
-    const content = ctaContext ? (ctaContext.articleTopic || ctaContext.placement) : inboundContent;
+    const originCampaign = (!hasExternalUtm && !ctaContext) ? buildJournalOriginCampaign(journalOrigin) : null;
+
+    let badgeSource = DEFAULT_UTM_SOURCE;
+    let badgeMedium = DEFAULT_UTM_MEDIUM;
+    let campaign = DEFAULT_UTM_CAMPAIGN;
+    let content = inboundContent;
+
+    if (hasExternalUtm) {
+      badgeSource = utmSource || DEFAULT_UTM_SOURCE;
+      badgeMedium = utmMedium || DEFAULT_UTM_MEDIUM;
+      campaign = inboundCampaign || DEFAULT_UTM_CAMPAIGN;
+      content = inboundContent;
+    } else if (ctaContext) {
+      badgeSource = 'journal';
+      badgeMedium = ctaContext.placement || 'article';
+      campaign = ctaContext.storeCampaign;
+      content = ctaContext.articleTopic || ctaContext.placement;
+    } else if (originCampaign) {
+      badgeSource = 'journal';
+      badgeMedium = 'lp_from_journal';
+      campaign = originCampaign;
+      content = (journalOrigin && journalOrigin.topic) || 'general';
+    }
 
     try {
       const urlObj = store.url;
       if (store.name === 'apple') {
         // Construct Campaign Token (ct) for App Store (max 40 characters)
         let ctValue = '';
-        if (ctaContext) {
-          ctValue = ctaContext.storeCampaign;
-        } else if (inboundCampaign) {
-          ctValue = inboundCampaign;
-          if (utmSource) {
-            ctValue += '_' + utmSource;
+        if (hasExternalUtm) {
+          if (inboundCampaign) {
+            ctValue = utmSource ? inboundCampaign + '_' + utmSource : inboundCampaign;
+          } else if (utmSource) {
+            ctValue = utmSource;
+          } else {
+            ctValue = DEFAULT_UTM_CAMPAIGN + '_' + DEFAULT_UTM_SOURCE;
           }
-        } else if (utmSource) {
-          ctValue = utmSource;
+        } else if (ctaContext) {
+          ctValue = ctaContext.storeCampaign;
+        } else if (originCampaign) {
+          ctValue = originCampaign;
         } else {
           ctValue = DEFAULT_UTM_CAMPAIGN + '_' + DEFAULT_UTM_SOURCE;
         }
@@ -244,7 +285,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (badgeMedium) playParams.push('utm_medium=' + encodeURIComponent(badgeMedium));
         if (campaign) playParams.push('utm_campaign=' + encodeURIComponent(campaign));
         if (content) playParams.push('utm_content=' + encodeURIComponent(content));
-        if (term) playParams.push('utm_term=' + encodeURIComponent(term));
+        if (utmTerm) playParams.push('utm_term=' + encodeURIComponent(utmTerm));
 
         if (playParams.length > 0) {
           const referrerString = playParams.join('&');
@@ -267,6 +308,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const eventParams = {
           'store_name': destinationStore.name,
           'destination_url': url,
+          'transport_type': 'beacon',
           ...(journalCtaParams || {})
         };
         if (!journalCtaParams) {
@@ -278,9 +320,15 @@ document.addEventListener('DOMContentLoaded', function() {
   });
 
   // Track each journal store badge once when at least half of it is visible.
+  // Sticky CTA bars are revealed only after the reader scrolls, and their
+  // view_journal_cta event is deferred until the bar actually becomes visible.
+  const stickyCtaEl = typeof document.querySelector === 'function' ? document.querySelector('.sticky-cta') : null;
+  const stickyBadgesToObserveLater = [];
+  let journalCtaObserver = null;
+
   if (typeof IntersectionObserver === 'function') {
     const seenJournalCtaBadges = new WeakSet();
-    const observer = new IntersectionObserver(function(entries) {
+    journalCtaObserver = new IntersectionObserver(function(entries) {
       entries.forEach(function(entry) {
         if (!entry.isIntersecting || seenJournalCtaBadges.has(entry.target)) return;
 
@@ -289,13 +337,43 @@ document.addEventListener('DOMContentLoaded', function() {
 
         seenJournalCtaBadges.add(entry.target);
         gtag('event', 'view_journal_cta', journalCtaParams);
-        observer.unobserve(entry.target);
+        journalCtaObserver.unobserve(entry.target);
       });
     }, { threshold: 0.5 });
 
     document.querySelectorAll('[data-journal-cta] .store-badge').forEach(function(badge) {
-      if (getStore(badge.getAttribute('href') || '')) observer.observe(badge);
+      if (!getStore(badge.getAttribute('href') || '')) return;
+      const ctaCtx = getJournalCtaContext(badge);
+      if (stickyCtaEl && ctaCtx && ctaCtx.placement === 'sticky' && typeof window.addEventListener === 'function') {
+        stickyBadgesToObserveLater.push(badge);
+      } else {
+        journalCtaObserver.observe(badge);
+      }
     });
+  }
+
+  if (stickyCtaEl && stickyCtaEl.classList && typeof window.addEventListener === 'function') {
+    stickyCtaEl.classList.add('sticky-cta--managed');
+    let stickyObserved = false;
+
+    const updateStickyVisibility = function() {
+      const scrollY = typeof window.scrollY === 'number' ? window.scrollY : 0;
+      const shouldShow = scrollY >= STICKY_CTA_REVEAL_SCROLL_Y;
+      if (shouldShow) {
+        stickyCtaEl.classList.add('is-visible');
+        if (!stickyObserved && journalCtaObserver) {
+          stickyObserved = true;
+          stickyBadgesToObserveLater.forEach(function(badge) {
+            journalCtaObserver.observe(badge);
+          });
+        }
+      } else {
+        stickyCtaEl.classList.remove('is-visible');
+      }
+    };
+
+    updateStickyVisibility();
+    window.addEventListener('scroll', updateStickyVisibility, { passive: true });
   }
 
   // Track when the calendar has led into the small, action-oriented next step.
@@ -325,17 +403,19 @@ document.addEventListener('DOMContentLoaded', function() {
     }
   }
 
-  // 4. Track Journal -> LP clicks and enrich with contextual UTM parameters
+  // 4. Track Journal -> LP clicks without appending utm_* to internal URLs
+  // (avoids splitting GA4 sessions / overwriting original organic attribution).
   if (window.location.pathname.includes('/journal')) {
     const isEn = window.location.pathname.includes('/journal/en');
-    const defaultLpPath = isEn ? '/index-en' : '/index.html';
+    const defaultLpPath = isEn ? '/index-en' : '/';
     const pageCtaElem = document.querySelector('[data-journal-cta]');
-    const pathSlug = window.location.pathname.split('/').filter(Boolean).pop().replace(/\.html$/, '');
-    const fallbackSlug = (pathSlug && pathSlug !== 'en' && pathSlug !== 'ja' && pathSlug !== 'journal') ? pathSlug : 'journal_index';
+    const pathParts = window.location.pathname.split('/').filter(Boolean);
+    const rawLast = pathParts.length > 0 ? pathParts[pathParts.length - 1].replace(/\.html$/, '') : '';
+    const fallbackSlug = (rawLast && rawLast !== 'en' && rawLast !== 'ja' && rawLast !== 'journal') ? rawLast : 'journal_index';
     const fallbackTopic = pageCtaElem && pageCtaElem.dataset.articleTopic ? pageCtaElem.dataset.articleTopic : 'general';
 
     const journalLpLinks = document.querySelectorAll(
-      'a.journal-lp-link, [data-journal-lp-link], .header-cta a[href*="index"], .site-header a[href*="index"], .breadcrumb a[href*="index"]'
+      'a.journal-lp-link, [data-journal-lp-link], .header-cta a[href="/"], .header-cta a[href*="index"], .site-header a[href="/"], .site-header a[href*="index"], .breadcrumb a[href="/"], .breadcrumb a[href*="index"]'
     );
 
     journalLpLinks.forEach(function(link) {
@@ -354,35 +434,60 @@ document.addEventListener('DOMContentLoaded', function() {
       const slug = (ctaContext && ctaContext.articleSlug) || (pageCtaElem && pageCtaElem.dataset.articleSlug) || fallbackSlug;
       const topic = (ctaContext && ctaContext.articleTopic) || (pageCtaElem && pageCtaElem.dataset.articleTopic) || fallbackTopic;
 
-      try {
-        const href = link.getAttribute('href');
-        if (href) {
-          const url = new URL(href, window.location.href);
-          if (url.origin === window.location.origin && (url.pathname === '/' || url.pathname.includes('index'))) {
-            if (!url.searchParams.get('utm_source')) {
-              url.searchParams.set('utm_source', 'journal');
-              url.searchParams.set('utm_medium', placement);
-              url.searchParams.set('utm_campaign', slug);
-              url.searchParams.set('utm_content', topic);
-              link.setAttribute('href', url.pathname + url.search + url.hash);
-            }
-          }
-        }
-      } catch (e) {
-        // ignore invalid URL strings
-      }
-
       link.addEventListener('click', function() {
+        try {
+          window.sessionStorage.setItem(JOURNAL_ORIGIN_STORAGE_KEY, JSON.stringify({
+            slug: slug,
+            topic: topic,
+            placement: placement,
+            lang: isEn ? 'en' : 'ja'
+          }));
+        } catch (e) {
+          // ignore storage errors
+        }
+
         if (typeof gtag === 'function') {
           gtag('event', 'click_journal_to_lp', {
             article_slug: slug,
             article_topic: topic,
             link_placement: placement,
-            destination_url: link.getAttribute('href') || defaultLpPath
+            destination_url: link.getAttribute('href') || defaultLpPath,
+            transport_type: 'beacon'
           });
         }
       });
     });
+
+    // 5. Progressive-enhancement category filter on Journal index pages
+    const filterButtons = Array.from(document.querySelectorAll('[data-journal-filter]'));
+    if (filterButtons.length > 0) {
+      const cards = Array.from(document.querySelectorAll('.journal-list .journal-card[data-category]'));
+      const countEl = document.querySelector('[data-journal-count]');
+
+      const applyFilter = function(category) {
+        let visibleCount = 0;
+        cards.forEach(function(card) {
+          const match = category === 'all' || card.dataset.category === category;
+          card.hidden = !match;
+          if (match) visibleCount += 1;
+        });
+        filterButtons.forEach(function(btn) {
+          const active = btn.dataset.journalFilter === category;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+        if (countEl) {
+          const suffix = countEl.dataset.countSuffix || '';
+          countEl.textContent = `${visibleCount}${suffix}`;
+        }
+      };
+
+      filterButtons.forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          applyFilter(btn.dataset.journalFilter || 'all');
+        });
+      });
+    }
   }
 
   // Track the quiet, post-reading app CTA only after it enters the viewport.
