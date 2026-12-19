@@ -165,6 +165,39 @@ for (const indexPath of ['journal/index.html', 'journal/en/index.html', 'journal
   }
 }
 
+// Index pages: canonical/og:url, title lengths, CollectionPage/ItemList + BreadcrumbList
+for (const lang of ['en', 'ja']) {
+  const page = { file: `journal/${lang}/index.html`, url: `https://kamidana.app/journal/${lang}/` };
+  const html = fs.readFileSync(path.join(root, page.file), 'utf8');
+  assert.match(html, new RegExp(`<link rel="canonical" href="${page.url}"`), `${page.file}: canonical`);
+  assert.match(html, new RegExp(`<meta property="og:url" content="${page.url}"`), `${page.file}: og:url matches canonical`);
+  const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+  assert.ok(titleMatch, `${page.file}: title present`);
+  const titleText = titleMatch[1].replace(/&amp;/g, '&').trim();
+  const ogTitleMatch = html.match(/<meta property="og:title" content="([^"]*)"/i);
+  assert.ok(ogTitleMatch, `${page.file}: og:title present`);
+  const ogTitleText = ogTitleMatch[1].replace(/&amp;/g, '&').trim();
+  const maxTitleLen = lang === 'en' ? 65 : 45;
+  assert.ok(titleText.length <= maxTitleLen, `${page.file}: title <= ${maxTitleLen} chars (got ${titleText.length})`);
+  assert.ok(ogTitleText.length <= maxTitleLen, `${page.file}: og:title <= ${maxTitleLen} chars (got ${ogTitleText.length})`);
+  const schemas = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
+  const collection = schemas.find((s) => s['@type'] === 'CollectionPage');
+  assert.ok(collection, `${page.file}: CollectionPage schema`);
+  assert.equal(collection.url, page.url, `${page.file}: CollectionPage url`);
+  assert.equal(collection.inLanguage, lang, `${page.file}: CollectionPage inLanguage`);
+  const listed = collection.mainEntity.itemListElement.map((item) => item.url);
+  const cardLinks = [...html.matchAll(/<h2 class="journal-card-title">\s*<a href="([^"]+)"/g)].map((m) => `https://kamidana.app${m[1]}`);
+  assert.ok(cardLinks.length > 0, `${page.file}: has cards`);
+  assert.deepEqual(listed, cardLinks, `${page.file}: ItemList matches visible cards`);
+  assert.equal(collection.mainEntity.numberOfItems, cardLinks.length, `${page.file}: numberOfItems`);
+  for (const link of cardLinks) {
+    assert.ok(existingPages.has(link.replace('https://kamidana.app', '')), `${page.file}: card target exists (${link})`);
+  }
+  const breadcrumb = schemas.find((s) => s['@type'] === 'BreadcrumbList');
+  assert.ok(breadcrumb, `${page.file}: BreadcrumbList schema`);
+  assert.equal(breadcrumb.itemListElement.at(-1).item, page.url, `${page.file}: breadcrumb ends at page`);
+}
+
 // Ensure all store campaigns are globally unique
 const dupCampaigns = [...allCampaigns.entries()].filter(([, pages]) => pages.length > 1);
 assert.deepEqual(dupCampaigns, [], `Duplicate store campaigns found: ${JSON.stringify(dupCampaigns)}`);
